@@ -192,9 +192,10 @@ export const api = {
       headers,
       body: formData,
     });
-    const data = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
+    const data = (await res.json().catch(() => ({}))) as { url?: string; error?: string; code?: string };
     if (!res.ok || !data.url) {
-      throw new Error(data.error || 'تعذر رفع الصورة.');
+      const code = typeof data.code === 'string' && data.code ? data.code : `HTTP_${res.status}`;
+      throw new Error(`[${code}] ${data.error || 'تعذر رفع الصورة.'}`);
     }
     return data.url;
   },

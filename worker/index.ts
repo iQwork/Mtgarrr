@@ -8,7 +8,6 @@ import {
   deriveSessionSecret,
   detectImageType,
   hashPasswordWeb,
-  isValidHttpUrl,
   stripQuotes,
   verifyAdminTokenWeb,
   verifyPasswordHashWeb,
@@ -17,6 +16,7 @@ import {
 import {
   createSupabaseRepository,
   DiagnosticError,
+  getDiagnosticHttpStatus,
   getOfferDiscountAmount,
   probeSupabaseHealth,
   type SupabaseEnvConfig,
@@ -404,8 +404,9 @@ async function handleApiRequest(request: Request, env: WorkerEnv): Promise<Respo
   } catch (err) {
     const code = err instanceof DiagnosticError ? err.code : 'WORKER_API_ERROR';
     const message = errMsg(err, 'حدث خطأ في الخادم.');
-    console.error('Worker API error:', code, message);
-    return jsonResponse({ error: message, code }, 400);
+    const status = getDiagnosticHttpStatus(err, 400);
+    console.error('Worker API error:', code, status, message);
+    return jsonResponse({ error: message, code }, status);
   }
 }
 

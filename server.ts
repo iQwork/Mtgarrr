@@ -9,8 +9,13 @@ import {
   STANDARD_SHIPPING_FEE,
   type OrderStatus,
 } from './src/shared/types.ts';
-import { getOfferDiscountAmount, repository, UPLOADS_DIR } from './server/repository.ts';
-import { probeSupabaseHealth } from './worker/supabase-repo.ts';
+import {
+  getOfferDiscountAmount,
+  getServerRepository,
+  probeServerSupabaseHealth,
+  UPLOADS_DIR,
+} from './server/repository.ts';
+import { DiagnosticError, getDiagnosticHttpStatus } from './worker/supabase-repo.ts';
 import {
   clearFailedAttempts,
   createAdminToken,
@@ -63,8 +68,15 @@ function getEnvAdminPassword(): string {
   return raw.trim().replace(/^['"]+|['"]+$/g, '').trim();
 }
 
-function errorMessage(err: unknown, fallback: string): string {
-  return err instanceof Error && err.message ? err.message : fallback;
+function sendError(res: Response, err: unknown, fallback: string, defaultStatus = 500): void {
+  const code = err instanceof DiagnosticError ? err.code : undefined;
+  const message = err instanceof Error && err.message ? err.message : fallback;
+  const status = getDiagnosticHttpStatus(err, defaultStatus);
+  if (code) {
+    res.status(status).json({ error: message, code });
+  } else {
+    res.status(status).json({ error: message });
+  }
 }
 
 async function startServer(): Promise<void> {
@@ -79,7 +91,7 @@ async function startServer(): Promise<void> {
     next();
   });
 
-  // Safe uploaded image serving with strict path confinement
+  // Safe legacy uploaded image serving with strict path confinement
   app.get('/api/uploads/:filename', (req, res) => {
     const filename = path.basename(String(req.params['filename'] || ''));
     if (!/^[a-f0-9-]+\.(jpg|png|webp)$/i.test(filename)) {
@@ -101,11 +113,7 @@ async function startServer(): Promise<void> {
 
   // ---------- Public Storefront APIs ----------
   app.get('/api/health', async (_req, res) => {
-    const health = await probeSupabaseHealth({
-      SUPABASE_URL: process.env['SUPABASE_URL'],
-      SUPABASE_SERVICE_ROLE_KEY: process.env['SUPABASE_SERVICE_ROLE_KEY'],
-      SUPABASE_STORAGE_BUCKET: process.env['SUPABASE_STORAGE_BUCKET'],
-    });
+    const health = await probeServerSupabaseHealth();
     res.json({
       runtime: 'express-node',
       ...health,
@@ -114,10 +122,11 @@ async function startServer(): Promise<void> {
 
   app.get('/api/storefront', async (_req, res) => {
     try {
+      const repo = getServerRepository();
       const [categories, products, featuredOffers] = await Promise.all([
-        repository.listCategories(),
-        repository.listProducts({ includeInactive: false }),
-        repository.listPublicOffers(),
+        repo.listCategories(),
+        repo.listProducts({ includeInactive: false }),
+        repo.listPublicOffers(),
       ]);
       res.json({
         categories,
@@ -127,16 +136,16 @@ async function startServer(): Promise<void> {
         freeShippingThreshold: FREE_SHIPPING_THRESHOLD,
       });
     } catch (err) {
-      res.status(500).json({ error: errorMessage(err, 'تعذر تحميل بيانات المتجر.') });
+      sendError(res, err, 'تعذر تحميل بيانات المتجر.', 500);
     }
   });
 
   app.get('/api/categories', async (_req, res) => {
     try {
-      const categories = await repository.listCategories();
+      const categories = await getServerRepository().listCategories();
       res.json({ categories });
     } catch (err) {
-      res.status(500).json({ error: errorMessage(err, 'تعذر تحميل الأقسام.') });
+      sendError(res, err, 'تعذر تحميل الأقسام.', 500);
     }
   });
 
@@ -145,7 +154,7 @@ async function startServer(): Promise<void> {
       const categoryId = typeof req.query['categoryId'] === 'string' ? req.query['categoryId'] : undefined;
       const search = typeof req.query['search'] === 'string' ? req.query['search'] : undefined;
       const featuredOnly = req.query['featured'] === 'true';
-      const products = await repository.listProducts({
+      const products = await getServerRepository().listProducts({
         includeInactive: false,
         categoryId,
         search,
@@ -153,20 +162,20 @@ async function startServer(): Promise<void> {
       });
       res.json({ products });
     } catch (err) {
-      res.status(500).json({ error: errorMessage(err, 'تعذر تحميل المنتجات.') });
+      sendError(res, err, 'تعذر تحميل المنتجات.', 500);
     }
   });
 
   app.get('/api/products/:id', async (req, res) => {
     try {
-      const product = await repository.getProductById(String(req.params['id']), false);
+      const product = await getServerRepository().getProductById(String(req.params['id']), false);
       if (!product) {
         res.status(404).json({ error: 'المنتج غير موجود.' });
         return;
       }
       res.json({ product });
     } catch (err) {
-      res.status(500).json({ error: errorMessage(err, 'تعذر تحميل تفاصيل المنتج.') });
+      sendError(res, err, 'تعذر تحميل تفاصيل المنتج.', 500);
     }
   });
 
@@ -182,7 +191,7 @@ async function startServer(): Promise<void> {
         res.status(400).json({ error: 'قيمة السلة غير صالحة.' });
         return;
       }
-      const offer = await repository.findOfferByCode(code);
+      const offer = await getServerRepository().findOfferByCode(code);
       if (!offer || !offer.isActive) {
         res.status(404).json({ error: 'كود الخصم غير صحيح أو غير مفعل.' });
         return;
@@ -209,40 +218,25 @@ async function startServer(): Promise<void> {
         discountAmount,
       });
     } catch (err) {
-      res.status(500).json({ error: errorMessage(err, 'تعذر التحقق من كود الخصم.') });
+      sendError(res, err, 'تعذر التحقق من كود الخصم.', 500);
     }
   });
 
   app.post('/api/orders', async (req, res) => {
     try {
-      const order = await repository.createOrder({
-        customerName: req.body?.customerName,
-        customerPhone: req.body?.customerPhone,
-        customerEmail: req.body?.customerEmail,
-        city: req.body?.city,
-        address: req.body?.address,
-        notes: req.body?.notes,
-        offerCode: req.body?.offerCode,
-        items: req.body?.items,
-      });
+      const order = await getServerRepository().createOrder(req.body || {});
       res.status(201).json({ order });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err, 'تعذر إتمام الطلب.') });
+      sendError(res, err, 'تعذر إتمام الطلب.', 400);
     }
   });
 
   app.post('/api/contact', async (req, res) => {
     try {
-      const message = await repository.createContactMessage({
-        name: req.body?.name,
-        phone: req.body?.phone,
-        email: req.body?.email,
-        subject: req.body?.subject,
-        message: req.body?.message,
-      });
+      const message = await getServerRepository().createContactMessage(req.body || {});
       res.status(201).json({ message });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err, 'تعذر إرسال الرسالة.') });
+      sendError(res, err, 'تعذر إرسال الرسالة.', 400);
     }
   });
 
@@ -250,13 +244,13 @@ async function startServer(): Promise<void> {
   app.get('/api/admin/auth/status', async (req, res) => {
     try {
       const envPasswordActive = Boolean(getEnvAdminPassword());
-      const storedHash = envPasswordActive ? null : await repository.getAdminPasswordHash();
+      const storedHash = envPasswordActive ? null : await getServerRepository().getAdminPasswordHash();
       const setupRequired = !envPasswordActive && !storedHash;
       const token = getBearerToken(req);
       const authenticated = Boolean(token && verifyAdminToken(token));
       res.json({ setupRequired, envPasswordActive, authenticated });
     } catch (err) {
-      res.status(500).json({ error: errorMessage(err, 'تعذر التحقق من حالة الدخول.') });
+      sendError(res, err, 'تعذر التحقق من حالة الدخول.', 500);
     }
   });
 
@@ -272,15 +266,16 @@ async function startServer(): Promise<void> {
         res.status(403).json({ error: 'تم إعداد كلمة مرور المدير مسبقاً عبر إعدادات الخادم.' });
         return;
       }
-      const existingHash = await repository.getAdminPasswordHash();
+      const repo = getServerRepository();
+      const existingHash = await repo.getAdminPasswordHash();
       if (existingHash) {
         res.status(409).json({ error: 'تم إنشاء كلمة مرور المدير مسبقاً. يرجى تسجيل الدخول.' });
         return;
       }
 
-      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
       const confirmPassword =
-        typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : password;
+        typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword.trim() : password;
       if (password.length < 8 || password.length > 128) {
         recordFailedAttempt(clientKey);
         res.status(400).json({ error: 'يجب أن تتكون كلمة المرور من 8 أحرف على الأقل.' });
@@ -291,12 +286,12 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      await repository.setAdminPasswordHash(hashPassword(password));
+      await repo.setAdminPasswordHash(hashPassword(password));
       clearFailedAttempts(clientKey);
       const token = createAdminToken();
       res.status(201).json({ token });
     } catch (err) {
-      res.status(500).json({ error: errorMessage(err, 'تعذر إعداد كلمة مرور المدير.') });
+      sendError(res, err, 'تعذر إعداد كلمة مرور المدير.', 500);
     }
   });
 
@@ -321,7 +316,7 @@ async function startServer(): Promise<void> {
       if (envPassword) {
         isValid = verifyPlainSecret(password, envPassword);
       } else {
-        const storedHash = await repository.getAdminPasswordHash();
+        const storedHash = await getServerRepository().getAdminPasswordHash();
         if (!storedHash) {
           res.status(409).json({ error: 'لم يتم إعداد كلمة مرور المدير بعد.' });
           return;
@@ -339,7 +334,7 @@ async function startServer(): Promise<void> {
       const token = createAdminToken();
       res.json({ token });
     } catch (err) {
-      res.status(500).json({ error: errorMessage(err, 'تعذر تسجيل الدخول.') });
+      sendError(res, err, 'تعذر تسجيل الدخول.', 500);
     }
   });
 
@@ -358,31 +353,32 @@ async function startServer(): Promise<void> {
         return;
       }
       const currentPassword =
-        typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
-      const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+        typeof req.body?.currentPassword === 'string' ? req.body.currentPassword.trim() : '';
+      const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword.trim() : '';
       if (newPassword.length < 8 || newPassword.length > 128) {
         res.status(400).json({ error: 'كلمة المرور الجديدة يجب أن تكون 8 أحرف على الأقل.' });
         return;
       }
-      const storedHash = await repository.getAdminPasswordHash();
+      const repo = getServerRepository();
+      const storedHash = await repo.getAdminPasswordHash();
       if (!storedHash || !verifyPasswordHash(currentPassword, storedHash)) {
         res.status(401).json({ error: 'كلمة المرور الحالية غير صحيحة.' });
         return;
       }
-      await repository.setAdminPasswordHash(hashPassword(newPassword));
+      await repo.setAdminPasswordHash(hashPassword(newPassword));
       res.json({ ok: true });
     } catch (err) {
-      res.status(500).json({ error: errorMessage(err, 'تعذر تغيير كلمة المرور.') });
+      sendError(res, err, 'تعذر تغيير كلمة المرور.', 500);
     }
   });
 
   // ---------- Protected Admin APIs ----------
   app.get('/api/admin/dashboard', requireAdmin, async (_req, res) => {
     try {
-      const summary = await repository.getDashboardSummary();
+      const summary = await getServerRepository().getDashboardSummary();
       res.json({ summary });
     } catch (err) {
-      res.status(500).json({ error: errorMessage(err, 'تعذر تحميل الإحصائيات.') });
+      sendError(res, err, 'تعذر تحميل الإحصائيات.', 500);
     }
   });
 
@@ -402,179 +398,179 @@ async function startServer(): Promise<void> {
         return;
       }
       try {
-        const url = await repository.saveUploadedImage(
-          req.file.buffer,
+        const url = await getServerRepository().saveUploadedImage(
+          new Uint8Array(req.file.buffer),
           detected.ext,
           detected.mime,
         );
         res.status(201).json({ url });
       } catch (err) {
-        res.status(500).json({ error: errorMessage(err, 'تعذر رفع الصورة.') });
+        sendError(res, err, 'تعذر رفع الصورة.', 500);
       }
     });
   });
 
   app.get('/api/admin/products', requireAdmin, async (_req, res) => {
     try {
-      const products = await repository.listProducts({ includeInactive: true });
+      const products = await getServerRepository().listProducts({ includeInactive: true });
       res.json({ products });
     } catch (err) {
-      res.status(500).json({ error: errorMessage(err, 'تعذر تحميل المنتجات.') });
+      sendError(res, err, 'تعذر تحميل المنتجات.', 500);
     }
   });
 
   app.post('/api/admin/products', requireAdmin, async (req, res) => {
     try {
-      const product = await repository.createProduct(req.body || {});
+      const product = await getServerRepository().createProduct(req.body || {});
       res.status(201).json({ product });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err, 'تعذر إضافة المنتج.') });
+      sendError(res, err, 'تعذر إضافة المنتج.', 400);
     }
   });
 
   app.put('/api/admin/products/:id', requireAdmin, async (req, res) => {
     try {
-      const product = await repository.updateProduct(String(req.params['id']), req.body || {});
+      const product = await getServerRepository().updateProduct(String(req.params['id']), req.body || {});
       res.json({ product });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err, 'تعذر تعديل المنتج.') });
+      sendError(res, err, 'تعذر تعديل المنتج.', 400);
     }
   });
 
   app.delete('/api/admin/products/:id', requireAdmin, async (req, res) => {
     try {
-      await repository.deleteProduct(String(req.params['id']));
+      await getServerRepository().deleteProduct(String(req.params['id']));
       res.json({ ok: true });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err, 'تعذر حذف المنتج.') });
+      sendError(res, err, 'تعذر حذف المنتج.', 400);
     }
   });
 
   app.get('/api/admin/categories', requireAdmin, async (_req, res) => {
     try {
-      const categories = await repository.listCategories();
+      const categories = await getServerRepository().listCategories();
       res.json({ categories });
     } catch (err) {
-      res.status(500).json({ error: errorMessage(err, 'تعذر تحميل الأقسام.') });
+      sendError(res, err, 'تعذر تحميل الأقسام.', 500);
     }
   });
 
   app.post('/api/admin/categories', requireAdmin, async (req, res) => {
     try {
-      const category = await repository.createCategory(req.body || {});
+      const category = await getServerRepository().createCategory(req.body || {});
       res.status(201).json({ category });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err, 'تعذر إضافة القسم.') });
+      sendError(res, err, 'تعذر إضافة القسم.', 400);
     }
   });
 
   app.put('/api/admin/categories/:id', requireAdmin, async (req, res) => {
     try {
-      const category = await repository.updateCategory(String(req.params['id']), req.body || {});
+      const category = await getServerRepository().updateCategory(String(req.params['id']), req.body || {});
       res.json({ category });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err, 'تعذر تعديل القسم.') });
+      sendError(res, err, 'تعذر تعديل القسم.', 400);
     }
   });
 
   app.delete('/api/admin/categories/:id', requireAdmin, async (req, res) => {
     try {
-      await repository.deleteCategory(String(req.params['id']));
+      await getServerRepository().deleteCategory(String(req.params['id']));
       res.json({ ok: true });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err, 'تعذر حذف القسم.') });
+      sendError(res, err, 'تعذر حذف القسم.', 400);
     }
   });
 
   app.get('/api/admin/orders', requireAdmin, async (_req, res) => {
     try {
-      const orders = await repository.listOrders();
+      const orders = await getServerRepository().listOrders();
       res.json({ orders });
     } catch (err) {
-      res.status(500).json({ error: errorMessage(err, 'تعذر تحميل الطلبات.') });
+      sendError(res, err, 'تعذر تحميل الطلبات.', 500);
     }
   });
 
   app.patch('/api/admin/orders/:id/status', requireAdmin, async (req, res) => {
     try {
       const status = String(req.body?.status || '') as OrderStatus;
-      const order = await repository.updateOrderStatus(String(req.params['id']), status);
+      const order = await getServerRepository().updateOrderStatus(String(req.params['id']), status);
       res.json({ order });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err, 'تعذر تحديث حالة الطلب.') });
+      sendError(res, err, 'تعذر تحديث حالة الطلب.', 400);
     }
   });
 
   app.delete('/api/admin/orders/:id', requireAdmin, async (req, res) => {
     try {
-      await repository.deleteOrder(String(req.params['id']));
+      await getServerRepository().deleteOrder(String(req.params['id']));
       res.json({ ok: true });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err, 'تعذر حذف الطلب.') });
+      sendError(res, err, 'تعذر حذف الطلب.', 400);
     }
   });
 
   app.get('/api/admin/offers', requireAdmin, async (_req, res) => {
     try {
-      const offers = await repository.listOffers(false);
+      const offers = await getServerRepository().listOffers(false);
       res.json({ offers });
     } catch (err) {
-      res.status(500).json({ error: errorMessage(err, 'تعذر تحميل العروض.') });
+      sendError(res, err, 'تعذر تحميل العروض.', 500);
     }
   });
 
   app.post('/api/admin/offers', requireAdmin, async (req, res) => {
     try {
-      const offer = await repository.createOffer(req.body || {});
+      const offer = await getServerRepository().createOffer(req.body || {});
       res.status(201).json({ offer });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err, 'تعذر إضافة العرض.') });
+      sendError(res, err, 'تعذر إضافة العرض.', 400);
     }
   });
 
   app.put('/api/admin/offers/:id', requireAdmin, async (req, res) => {
     try {
-      const offer = await repository.updateOffer(String(req.params['id']), req.body || {});
+      const offer = await getServerRepository().updateOffer(String(req.params['id']), req.body || {});
       res.json({ offer });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err, 'تعذر تعديل العرض.') });
+      sendError(res, err, 'تعذر تعديل العرض.', 400);
     }
   });
 
   app.delete('/api/admin/offers/:id', requireAdmin, async (req, res) => {
     try {
-      await repository.deleteOffer(String(req.params['id']));
+      await getServerRepository().deleteOffer(String(req.params['id']));
       res.json({ ok: true });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err, 'تعذر حذف العرض.') });
+      sendError(res, err, 'تعذر حذف العرض.', 400);
     }
   });
 
   app.get('/api/admin/messages', requireAdmin, async (_req, res) => {
     try {
-      const messages = await repository.listContactMessages();
+      const messages = await getServerRepository().listContactMessages();
       res.json({ messages });
     } catch (err) {
-      res.status(500).json({ error: errorMessage(err, 'تعذر تحميل الرسائل.') });
+      sendError(res, err, 'تعذر تحميل الرسائل.', 500);
     }
   });
 
   app.patch('/api/admin/messages/:id/read', requireAdmin, async (req, res) => {
     try {
       const isRead = Boolean(req.body?.isRead);
-      const message = await repository.markMessageRead(String(req.params['id']), isRead);
+      const message = await getServerRepository().markMessageRead(String(req.params['id']), isRead);
       res.json({ message });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err, 'تعذر تحديث الرسالة.') });
+      sendError(res, err, 'تعذر تحديث الرسالة.', 400);
     }
   });
 
   app.delete('/api/admin/messages/:id', requireAdmin, async (req, res) => {
     try {
-      await repository.deleteContactMessage(String(req.params['id']));
+      await getServerRepository().deleteContactMessage(String(req.params['id']));
       res.json({ ok: true });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err, 'تعذر حذف الرسالة.') });
+      sendError(res, err, 'تعذر حذف الرسالة.', 400);
     }
   });
 

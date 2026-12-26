@@ -46,6 +46,37 @@ export class DiagnosticError extends Error {
   }
 }
 
+export const DEFAULT_STORAGE_BUCKET = 'products';
+
+export function getDiagnosticHttpStatus(err: unknown, fallback = 400): number {
+  if (!(err instanceof DiagnosticError)) return fallback;
+  const code = err.code;
+  if (
+    code === 'MISSING_SUPABASE_ENV' ||
+    code === 'MISSING_SUPABASE_URL' ||
+    code === 'MISSING_SUPABASE_SERVICE_KEY' ||
+    code === 'SUPABASE_URL_CONTAINS_API_KEY' ||
+    code === 'INVALID_SUPABASE_URL' ||
+    code === 'SUPABASE_CONFIG_ERROR'
+  ) {
+    return 503;
+  }
+  if (
+    code.startsWith('TABLE_MISSING') ||
+    code.startsWith('RLS_PERMISSION_DENIED') ||
+    code.startsWith('INVALID_SUPABASE_KEY') ||
+    code === 'STORAGE_BUCKET_MISSING' ||
+    code === 'SUPABASE_NETWORK_ERROR' ||
+    code.startsWith('SUPABASE_')
+  ) {
+    return 500;
+  }
+  if (code.startsWith('DUPLICATE_VALUE') || code.startsWith('INVALID_ID') || code.startsWith('FK_VIOLATION')) {
+    return 400;
+  }
+  return fallback;
+}
+
 export function formatSupabaseError(
   context: string,
   err: { code?: string; message?: string; status?: number } | null | undefined,
@@ -55,16 +86,16 @@ export function formatSupabaseError(
   const rawMsg = String(err?.message || '').trim();
   const lower = rawMsg.toLowerCase();
 
-  if (rawCode === '42P01' || rawCode === 'PGRST205' || lower.includes('does not exist')) {
+  if (rawCode === '42P01' || rawCode === 'PGRST205' || lower.includes('does not exist') || lower.includes('could not find the table')) {
     return new DiagnosticError(
-      `TABLE_MISSING:${rawCode || '42P01'}`,
+      `TABLE_MISSING:${rawCode || 'PGRST205'}`,
       `جدول غير موجود (${context}). قم بتشغيل supabase/schema.sql داخل SQL Editor في Supabase. التفاصيل: ${rawMsg}`,
     );
   }
   if (rawCode === '42501' || lower.includes('permission denied') || lower.includes('row-level security')) {
     return new DiagnosticError(
       `RLS_PERMISSION_DENIED:${rawCode || '42501'}`,
-      `رفض صلاحيات RLS (${context}). تأكد من استخدام SUPABASE_SERVICE_ROLE_KEY وليس المفتاح العام (anon).`,
+      `رفض صلاحيات RLS (${context}). تأكد من استخدام SUPABASE_SERVICE_ROLE_KEY (أو sb_secret_...) وليس المفتاح العام (anon/publishable).`,
     );
   }
   if (
@@ -81,13 +112,25 @@ export function formatSupabaseError(
   if (lower.includes('bucket not found')) {
     return new DiagnosticError(
       'STORAGE_BUCKET_MISSING',
-      `حاوية التخزين "${bucket || 'perfume-images'}" غير موجودة في Supabase Storage.`,
+      `حاوية التخزين "${bucket || DEFAULT_STORAGE_BUCKET}" غير موجودة في Supabase Storage.`,
     );
   }
   if (rawCode === '23505' || lower.includes('duplicate key')) {
     return new DiagnosticError(
       `DUPLICATE_VALUE:${rawCode || '23505'}`,
       `قيمة مكررة (${context}): ${rawMsg}`,
+    );
+  }
+  if (rawCode === '22P02' || lower.includes('invalid input syntax')) {
+    return new DiagnosticError(
+      `INVALID_ID:${rawCode || '22P02'}`,
+      `صيغة المعرّف أو القيمة غير صالحة (${context}): ${rawMsg}`,
+    );
+  }
+  if (rawCode === '23503' || lower.includes('foreign key')) {
+    return new DiagnosticError(
+      `FK_VIOLATION:${rawCode || '23503'}`,
+      `مرجع غير موجود (${context}): ${rawMsg}`,
     );
   }
   if (lower.includes('fetch failed') || lower.includes('enotfound') || lower.includes('network')) {
@@ -108,7 +151,7 @@ export function getSupabaseClientOrThrow(env: SupabaseEnvConfig): {
 } {
   const url = stripQuotes(env.SUPABASE_URL);
   const key = stripQuotes(env.SUPABASE_SERVICE_ROLE_KEY);
-  const bucket = stripQuotes(env.SUPABASE_STORAGE_BUCKET) || 'perfume-images';
+  const bucket = stripQuotes(env.SUPABASE_STORAGE_BUCKET) || DEFAULT_STORAGE_BUCKET;
 
   if (!url && !key) {
     throw new DiagnosticError(
@@ -138,6 +181,7 @@ export function getSupabaseClientOrThrow(env: SupabaseEnvConfig): {
     );
   }
   return {
+    // Works with both legacy service_role JWT keys and new sb_secret_... keys in @supabase/supabase-js v2.
     client: createClient(url, key, {
       auth: { persistSession: false, autoRefreshToken: false },
     }),
@@ -148,7 +192,7 @@ export function getSupabaseClientOrThrow(env: SupabaseEnvConfig): {
 export async function probeSupabaseHealth(env: SupabaseEnvConfig) {
   const rawUrl = stripQuotes(env.SUPABASE_URL);
   const rawKey = stripQuotes(env.SUPABASE_SERVICE_ROLE_KEY);
-  const bucketName = stripQuotes(env.SUPABASE_STORAGE_BUCKET) || 'perfume-images';
+  const bucketName = stripQuotes(env.SUPABASE_STORAGE_BUCKET) || DEFAULT_STORAGE_BUCKET;
   const urlValid = isValidHttpUrl(rawUrl);
   const hasServiceKey = Boolean(rawKey);
   const urlLooksLikeKey = /^(sb_|eyJ)/i.test(rawUrl);
@@ -193,11 +237,21 @@ export async function probeSupabaseHealth(env: SupabaseEnvConfig) {
 
     await Promise.all(
       REQUIRED_TABLES.map(async (tableName) => {
-        const { count, error } = await client
+        // Use GET (not HEAD) because PostgREST returns an empty 404 body on HEAD for missing tables,
+        // which supabase-js may report without an error object.
+        const { count, error, status } = await client
           .from(tableName)
-          .select('*', { count: 'exact', head: true });
+          .select('*', { count: 'exact' })
+          .limit(1);
         if (error) {
           const formatted = formatSupabaseError(tableName, error, bucketName);
+          tables[tableName] = { ok: false, code: formatted.code, message: formatted.message };
+        } else if (status >= 400) {
+          const formatted = formatSupabaseError(
+            tableName,
+            { code: status === 404 ? 'PGRST205' : String(status), message: `HTTP ${status}`, status },
+            bucketName,
+          );
           tables[tableName] = { ok: false, code: formatted.code, message: formatted.message };
         } else {
           tables[tableName] = { ok: true, count: count ?? 0 };
@@ -392,8 +446,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
         .eq('key', 'admin_password_hash')
         .maybeSingle();
       if (error) {
-        console.error('Supabase getAdminPasswordHash error:', error.message);
-        throw new Error('تعذر التحقق من إعدادات الحماية في Supabase.');
+        console.error('Supabase getAdminPasswordHash error:', error.code, error.message);
+        throw formatSupabaseError('admin_settings.get', error, bucket);
       }
       return data ? String(data.value) : null;
     },
@@ -405,8 +459,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
         updated_at: new Date().toISOString(),
       });
       if (error) {
-        console.error('Supabase setAdminPasswordHash error:', error.message);
-        throw new Error('تعذر حفظ كلمة المرور في Supabase.');
+        console.error('Supabase setAdminPasswordHash error:', error.code, error.message);
+        throw formatSupabaseError('admin_settings.upsert', error, bucket);
       }
     },
 
@@ -417,7 +471,7 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
         .upload(filename, bytes, { contentType: mime, upsert: false });
       if (error) {
         console.error('Supabase storage upload error:', error.message);
-        throw new Error(`تعذر رفع الصورة إلى الحاوية "${bucket}" في Supabase Storage.`);
+        throw formatSupabaseError(`storage.upload:${bucket}`, error, bucket);
       }
       const { data } = supabase.storage.from(bucket).getPublicUrl(filename);
       return data.publicUrl;
@@ -430,8 +484,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
         .order('sort_order', { ascending: true })
         .order('created_at', { ascending: true });
       if (error) {
-        console.error('Supabase listCategories error:', error.message);
-        throw new Error('تعذر تحميل الأقسام من قاعدة البيانات.');
+        console.error('Supabase listCategories error:', error.code, error.message);
+        throw formatSupabaseError('categories.select', error, bucket);
       }
       return (data || []).map((row) => toCategory(row as Record<string, unknown>));
     },
@@ -449,8 +503,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
         .select('*')
         .single();
       if (error) {
-        console.error('Supabase createCategory error:', error.message);
-        throw new Error('تعذر إضافة القسم.');
+        console.error('Supabase createCategory error:', error.code, error.message);
+        throw formatSupabaseError('categories.insert', error, bucket);
       }
       return toCategory(data as Record<string, unknown>);
     },
@@ -474,8 +528,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
         .select('*')
         .single();
       if (error) {
-        console.error('Supabase updateCategory error:', error.message);
-        throw new Error('تعذر تحديث القسم.');
+        console.error('Supabase updateCategory error:', error.code, error.message);
+        throw formatSupabaseError('categories.update', error, bucket);
       }
       return toCategory(data as Record<string, unknown>);
     },
@@ -483,8 +537,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
     async deleteCategory(id: string): Promise<void> {
       const { error } = await supabase.from('categories').delete().eq('id', id);
       if (error) {
-        console.error('Supabase deleteCategory error:', error.message);
-        throw new Error('تعذر حذف القسم.');
+        console.error('Supabase deleteCategory error:', error.code, error.message);
+        throw formatSupabaseError('categories.delete', error, bucket);
       }
     },
 
@@ -504,8 +558,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
 
       const { data, error } = await query;
       if (error) {
-        console.error('Supabase listProducts error:', error.message);
-        throw new Error('تعذر تحميل المنتجات من قاعدة البيانات.');
+        console.error('Supabase listProducts error:', error.code, error.message);
+        throw formatSupabaseError('products.select', error, bucket);
       }
 
       let products = (data || []).map((row) => toProduct(row as Record<string, unknown>, categoryMap));
@@ -533,8 +587,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
       if (!includeInactive) query = query.eq('is_active', true);
       const { data, error } = await query.maybeSingle();
       if (error) {
-        console.error('Supabase getProductById error:', error.message);
-        throw new Error('تعذر تحميل بيانات المنتج.');
+        console.error('Supabase getProductById error:', error.code, error.message);
+        throw formatSupabaseError('products.get', error, bucket);
       }
       return data ? toProduct(data as Record<string, unknown>, categoryMap) : null;
     },
@@ -579,8 +633,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
         .select('*')
         .single();
       if (error) {
-        console.error('Supabase createProduct error:', error.message);
-        throw new Error('تعذر إضافة المنتج.');
+        console.error('Supabase createProduct error:', error.code, error.message);
+        throw formatSupabaseError('products.insert', error, bucket);
       }
       return toProduct(data as Record<string, unknown>);
     },
@@ -630,8 +684,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
         .select('*')
         .single();
       if (error) {
-        console.error('Supabase updateProduct error:', error.message);
-        throw new Error('تعذر تحديث المنتج.');
+        console.error('Supabase updateProduct error:', error.code, error.message);
+        throw formatSupabaseError('products.update', error, bucket);
       }
       return toProduct(data as Record<string, unknown>);
     },
@@ -639,8 +693,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
     async deleteProduct(id: string): Promise<void> {
       const { error } = await supabase.from('products').delete().eq('id', id);
       if (error) {
-        console.error('Supabase deleteProduct error:', error.message);
-        throw new Error('تعذر حذف المنتج.');
+        console.error('Supabase deleteProduct error:', error.code, error.message);
+        throw formatSupabaseError('products.delete', error, bucket);
       }
     },
 
@@ -649,8 +703,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
       if (activeOnly) query = query.eq('is_active', true);
       const { data, error } = await query;
       if (error) {
-        console.error('Supabase listOffers error:', error.message);
-        throw new Error('تعذر تحميل العروض من قاعدة البيانات.');
+        console.error('Supabase listOffers error:', error.code, error.message);
+        throw formatSupabaseError('offers.select', error, bucket);
       }
       const list = (data || []).map((row) => toOffer(row as Record<string, unknown>));
       return activeOnly
@@ -681,8 +735,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
         .eq('code', normalized)
         .maybeSingle();
       if (error) {
-        console.error('Supabase findOfferByCode error:', error.message);
-        throw new Error('تعذر التحقق من كود الخصم.');
+        console.error('Supabase findOfferByCode error:', error.code, error.message);
+        throw formatSupabaseError('offers.getByCode', error, bucket);
       }
       return data ? toOffer(data as Record<string, unknown>) : null;
     },
@@ -713,8 +767,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
         .select('*')
         .single();
       if (error) {
-        console.error('Supabase createOffer error:', error.message);
-        throw new Error('تعذر إنشاء العرض (ربما كود الخصم مستخدم مسبقاً).');
+        console.error('Supabase createOffer error:', error.code, error.message);
+        throw formatSupabaseError('offers.insert', error, bucket);
       }
       return toOffer(data as Record<string, unknown>);
     },
@@ -741,8 +795,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
         .select('*')
         .single();
       if (error) {
-        console.error('Supabase updateOffer error:', error.message);
-        throw new Error('تعذر تحديث العرض.');
+        console.error('Supabase updateOffer error:', error.code, error.message);
+        throw formatSupabaseError('offers.update', error, bucket);
       }
       return toOffer(data as Record<string, unknown>);
     },
@@ -750,8 +804,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
     async deleteOffer(id: string): Promise<void> {
       const { error } = await supabase.from('offers').delete().eq('id', id);
       if (error) {
-        console.error('Supabase deleteOffer error:', error.message);
-        throw new Error('تعذر حذف العرض.');
+        console.error('Supabase deleteOffer error:', error.code, error.message);
+        throw formatSupabaseError('offers.delete', error, bucket);
       }
     },
 
@@ -785,8 +839,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
         .in('id', productIds)
         .eq('is_active', true);
       if (prodError) {
-        console.error('Supabase createOrder load products error:', prodError.message);
-        throw new Error('تعذر التحقق من توفر المنتجات.');
+        console.error('Supabase createOrder load products error:', prodError.code, prodError.message);
+        throw formatSupabaseError('orders.loadProducts', prodError, bucket);
       }
 
       const prodMap = new Map(
@@ -861,8 +915,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
         .select('*')
         .single();
       if (orderErr || !orderRow) {
-        console.error('Supabase insert order error:', orderErr?.message);
-        throw new Error('تعذر حفظ الطلب في قاعدة البيانات.');
+        console.error('Supabase insert order error:', orderErr?.code, orderErr?.message);
+        throw formatSupabaseError('orders.insert', orderErr, bucket);
       }
 
       const orderId = String(orderRow['id']);
@@ -882,15 +936,18 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
         )
         .select('*');
       if (itemsErr) {
-        console.error('Supabase insert order items error:', itemsErr.message);
-        throw new Error('تعذر حفظ تفاصيل الطلب.');
+        console.error('Supabase insert order items error:', itemsErr.code, itemsErr.message);
+        throw formatSupabaseError('order_items.insert', itemsErr, bucket);
       }
 
       for (const item of itemsPayload) {
-        await supabase
+        const { error: stockErr } = await supabase
           .from('products')
           .update({ stock: item.newStock, updated_at: now })
           .eq('id', item.product_id);
+        if (stockErr) {
+          console.error('Supabase stock update warning:', stockErr.code, stockErr.message);
+        }
       }
 
       return toOrder(
@@ -905,8 +962,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
         .select('*')
         .order('created_at', { ascending: false });
       if (orderErr) {
-        console.error('Supabase listOrders error:', orderErr.message);
-        throw new Error('تعذر تحميل الطلبات.');
+        console.error('Supabase listOrders error:', orderErr.code, orderErr.message);
+        throw formatSupabaseError('orders.select', orderErr, bucket);
       }
       const orderIds = (orderRows || []).map((o) => String(o['id']));
       const itemsByOrder = new Map<string, OrderItem[]>();
@@ -916,8 +973,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
           .select('*')
           .in('order_id', orderIds);
         if (itemsErr) {
-          console.error('Supabase listOrders items error:', itemsErr.message);
-          throw new Error('تعذر تحميل عناصر الطلبات.');
+          console.error('Supabase listOrders items error:', itemsErr.code, itemsErr.message);
+          throw formatSupabaseError('order_items.select', itemsErr, bucket);
         }
         for (const r of itemRows || []) {
           const item = toOrderItem(r as Record<string, unknown>);
@@ -941,8 +998,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
         .select('*')
         .single();
       if (error || !orderRow) {
-        console.error('Supabase updateOrderStatus error:', error?.message);
-        throw new Error('تعذر تحديث حالة الطلب.');
+        console.error('Supabase updateOrderStatus error:', error?.code, error?.message);
+        throw formatSupabaseError('orders.updateStatus', error, bucket);
       }
       const { data: itemRows } = await supabase.from('order_items').select('*').eq('order_id', id);
       return toOrder(
@@ -954,8 +1011,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
     async deleteOrder(id: string): Promise<void> {
       const { error } = await supabase.from('orders').delete().eq('id', id);
       if (error) {
-        console.error('Supabase deleteOrder error:', error.message);
-        throw new Error('تعذر حذف الطلب.');
+        console.error('Supabase deleteOrder error:', error.code, error.message);
+        throw formatSupabaseError('orders.delete', error, bucket);
       }
     },
 
@@ -977,8 +1034,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
         .select('*')
         .single();
       if (error) {
-        console.error('Supabase createContactMessage error:', error.message);
-        throw new Error('تعذر إرسال الرسالة.');
+        console.error('Supabase createContactMessage error:', error.code, error.message);
+        throw formatSupabaseError('contact_messages.insert', error, bucket);
       }
       return toContactMessage(data as Record<string, unknown>);
     },
@@ -989,8 +1046,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
         .select('*')
         .order('created_at', { ascending: false });
       if (error) {
-        console.error('Supabase listContactMessages error:', error.message);
-        throw new Error('تعذر تحميل الرسائل.');
+        console.error('Supabase listContactMessages error:', error.code, error.message);
+        throw formatSupabaseError('contact_messages.select', error, bucket);
       }
       return (data || []).map((r) => toContactMessage(r as Record<string, unknown>));
     },
@@ -1003,8 +1060,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
         .select('*')
         .single();
       if (error) {
-        console.error('Supabase markMessageRead error:', error.message);
-        throw new Error('تعذر تحديث حالة الرسالة.');
+        console.error('Supabase markMessageRead error:', error.code, error.message);
+        throw formatSupabaseError('contact_messages.update', error, bucket);
       }
       return toContactMessage(data as Record<string, unknown>);
     },
@@ -1012,8 +1069,8 @@ export function createSupabaseRepository(env: SupabaseEnvConfig) {
     async deleteContactMessage(id: string): Promise<void> {
       const { error } = await supabase.from('contact_messages').delete().eq('id', id);
       if (error) {
-        console.error('Supabase deleteContactMessage error:', error.message);
-        throw new Error('تعذر حذف الرسالة.');
+        console.error('Supabase deleteContactMessage error:', error.code, error.message);
+        throw formatSupabaseError('contact_messages.delete', error, bucket);
       }
     },
 

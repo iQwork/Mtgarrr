@@ -134,13 +134,14 @@ create policy "Public read active products"
 
 -- إعداد Storage Bucket لصور المنتجات (عام للقراءة، والرفع عبر الخادم فقط)
 insert into storage.buckets (id, name, public)
-values ('perfume-images', 'perfume-images', true)
+values ('products', 'products', true)
 on conflict (id) do nothing;
 
 drop policy if exists "Public read perfume images" on storage.objects;
-create policy "Public read perfume images"
+drop policy if exists "Public read products images" on storage.objects;
+create policy "Public read products images"
   on storage.objects for select
-  using (bucket_id = 'perfume-images');
+  using (bucket_id = 'products');
 
 -- استعلام اختياري للتحقق من وجود جميع الجداول وتفعيل RLS:
 -- select tablename, rowsecurity from pg_tables where schemaname = 'public' order by tablename;

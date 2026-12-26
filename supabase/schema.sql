@@ -1,5 +1,5 @@
--- Luxury Perfumes — Supabase PostgreSQL Schema
--- قم بتشغيل هذا الملف داخل SQL Editor في مشروع Supabase الخاص بك.
+-- Luxury Perfumes — Supabase PostgreSQL Schema (Idempotent & RLS-Hardened)
+-- قم بتشغيل هذا الملف بالكامل داخل SQL Editor في مشروع Supabase الخاص بك.
 
 create extension if not exists "pgcrypto";
 
@@ -95,7 +95,7 @@ create table if not exists public.contact_messages (
   created_at timestamptz not null default now()
 );
 
--- 7. جدول إعدادات المدير (Admin Credential Hash — يستخدم فقط عند عدم ضبط ADMIN_PASSWORD في متغيرات البيئة)
+-- 7. جدول إعدادات المدير (Admin Credential Hash — يستخدم فقط عند عدم ضبط ADMIN_PASSWORD)
 create table if not exists public.admin_settings (
   key text primary key,
   value text not null,
@@ -109,7 +109,7 @@ create index if not exists idx_orders_status on public.orders(status);
 create index if not exists idx_orders_created_at on public.orders(created_at desc);
 create index if not exists idx_order_items_order_id on public.order_items(order_id);
 
--- تفعيل Row Level Security (RLS) لحماية البيانات
+-- تفعيل Row Level Security (RLS) لحماية جميع الجداول
 alter table public.categories enable row level security;
 alter table public.products enable row level security;
 alter table public.offers enable row level security;
@@ -118,11 +118,16 @@ alter table public.order_items enable row level security;
 alter table public.contact_messages enable row level security;
 alter table public.admin_settings enable row level security;
 
--- السماح بالقراءة العامة للمنتجات والأقسام النشطة فقط (المعاملات الحساسة تتم عبر الخادم فقط باستخدام service_role)
+-- سياسات RLS آمنة وقابلة لإعادة التشغيل دون أخطاء
+-- الجداول الحساسة (orders, order_items, offers, contact_messages, admin_settings) لا تملك سياسات قراءة أو كتابة عامة
+-- وتتم جميع عملياتها الحساسة حصراً من جهة الخادم (Cloudflare Worker / Express) باستخدام SUPABASE_SERVICE_ROLE_KEY.
+
+drop policy if exists "Public read active categories" on public.categories;
 create policy "Public read active categories"
   on public.categories for select
   using (true);
 
+drop policy if exists "Public read active products" on public.products;
 create policy "Public read active products"
   on public.products for select
   using (is_active = true);
@@ -132,6 +137,10 @@ insert into storage.buckets (id, name, public)
 values ('perfume-images', 'perfume-images', true)
 on conflict (id) do nothing;
 
+drop policy if exists "Public read perfume images" on storage.objects;
 create policy "Public read perfume images"
   on storage.objects for select
   using (bucket_id = 'perfume-images');
+
+-- استعلام اختياري للتحقق من وجود جميع الجداول وتفعيل RLS:
+-- select tablename, rowsecurity from pg_tables where schemaname = 'public' order by tablename;

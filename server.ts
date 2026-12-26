@@ -10,6 +10,7 @@ import {
   type OrderStatus,
 } from './src/shared/types.ts';
 import { getOfferDiscountAmount, repository, UPLOADS_DIR } from './server/repository.ts';
+import { probeSupabaseHealth } from './worker/supabase-repo.ts';
 import {
   clearFailedAttempts,
   createAdminToken,
@@ -99,8 +100,16 @@ async function startServer(): Promise<void> {
   });
 
   // ---------- Public Storefront APIs ----------
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+  app.get('/api/health', async (_req, res) => {
+    const health = await probeSupabaseHealth({
+      SUPABASE_URL: process.env['SUPABASE_URL'],
+      SUPABASE_SERVICE_ROLE_KEY: process.env['SUPABASE_SERVICE_ROLE_KEY'],
+      SUPABASE_STORAGE_BUCKET: process.env['SUPABASE_STORAGE_BUCKET'],
+    });
+    res.json({
+      runtime: 'express-node',
+      ...health,
+    });
   });
 
   app.get('/api/storefront', async (_req, res) => {

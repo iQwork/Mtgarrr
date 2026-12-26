@@ -48,12 +48,13 @@ async function requestJson<T>(
       cache: 'no-store',
       credentials: 'same-origin',
     });
-  } catch {
+  } catch (networkErr) {
     if (method === 'GET' && retryCount < 1) {
       await new Promise((r) => window.setTimeout(r, 600));
       return requestJson<T>(url, options, useAdmin, retryCount + 1);
     }
-    throw new Error('تعذر الاتصال بالخادم. يرجى التحقق من الاتصال والمحاولة مرة أخرى.');
+    const reason = networkErr instanceof Error ? networkErr.message : 'Failed to fetch';
+    throw new Error(`[NETWORK_ERROR] تعذر الاتصال بالخادم (${url}): ${reason}`);
   }
 
   const contentType = res.headers.get('content-type') || '';
@@ -72,21 +73,25 @@ async function requestJson<T>(
   let data: Record<string, unknown> = {};
   if (text) {
     if (!isJsonResponse) {
-      throw new Error('تعذر الاتصال بواجهة البيانات. يرجى تحديث الصفحة والمحاولة مرة أخرى.');
+      throw new Error(
+        `[NON_JSON_RESPONSE] المسار ${url} أرجع HTTP ${res.status} بنوع (${contentType || 'غير معروف'}) بدلاً من JSON.`,
+      );
     }
     try {
       data = JSON.parse(text) as Record<string, unknown>;
-    } catch {
-      throw new Error('تعذر قراءة استجابة الخادم. يرجى إعادة المحاولة.');
+    } catch (parseErr) {
+      const reason = parseErr instanceof Error ? parseErr.message : 'Invalid JSON';
+      throw new Error(`[JSON_PARSE_ERROR] المسار ${url}: ${reason}`);
     }
   }
 
   if (!res.ok) {
+    const code = typeof data['code'] === 'string' && data['code'] ? data['code'] : `HTTP_${res.status}`;
     const errMsg = typeof data['error'] === 'string' ? data['error'] : 'حدث خطأ أثناء تنفيذ الطلب.';
     if (res.status === 401 && useAdmin) {
       adminToken = null;
     }
-    throw new Error(errMsg);
+    throw new Error(`[${code}] ${errMsg}`);
   }
   return data as T;
 }

@@ -52,6 +52,7 @@ export function AdminPage({ onBackToStore, onStoreDataChanged }: AdminPageProps)
 
   const loadAuthStatus = useCallback(async () => {
     setAuthLoading(true);
+    setError('');
     try {
       const status = await api.getAdminAuthStatus();
       setSetupRequired(status.setupRequired);
@@ -125,7 +126,9 @@ export function AdminPage({ onBackToStore, onStoreDataChanged }: AdminPageProps)
     return (
       <AdminAuthScreen
         setupRequired={setupRequired}
+        initialError={error}
         onAuthenticated={() => {
+          setError('');
           setSetupRequired(false);
           setAuthenticated(true);
         }}

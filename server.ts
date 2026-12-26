@@ -58,7 +58,8 @@ function requireAdmin(req: Request, res: Response, next: NextFunction): void {
 }
 
 function getEnvAdminPassword(): string {
-  return process.env['ADMIN_PASSWORD']?.trim() || '';
+  const raw = process.env['ADMIN_PASSWORD'] || '';
+  return raw.trim().replace(/^['"]+|['"]+$/g, '').trim();
 }
 
 function errorMessage(err: unknown, fallback: string): string {
@@ -68,6 +69,7 @@ function errorMessage(err: unknown, fallback: string): string {
 async function startServer(): Promise<void> {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
   app.use((_req, res, next) => {
@@ -297,7 +299,8 @@ async function startServer(): Promise<void> {
     }
 
     try {
-      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+      const password = rawPassword.trim();
       if (!password) {
         recordFailedAttempt(clientKey);
         res.status(400).json({ error: 'يرجى إدخال كلمة المرور.' });
@@ -566,6 +569,20 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // Ensure unmatched /api/* requests and JSON parse errors ALWAYS return JSON (never HTML)
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'المسار غير موجود.' });
+  });
+
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/api/')) {
+      console.error('API error:', err instanceof Error ? err.message : err);
+      res.status(400).json({ error: 'طلب غير صالح إلى الخادم.' });
+      return;
+    }
+    next(err);
+  });
+
   // Frontend Vite middleware in development or static dist in production
   if (!isProduction) {
     const vite = await createViteServer({
@@ -576,11 +593,7 @@ async function startServer(): Promise<void> {
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
-    app.get('*', (req, res) => {
-      if (req.path.startsWith('/api/')) {
-        res.status(404).json({ error: 'المسار غير موجود.' });
-        return;
-      }
+    app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

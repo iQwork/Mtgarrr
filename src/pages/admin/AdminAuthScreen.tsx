@@ -1,21 +1,24 @@
-import { ArrowRight, KeyRound, Lock } from 'lucide-react';
+import { ArrowRight, Eye, EyeOff, KeyRound, Lock } from 'lucide-react';
 import { useState } from 'react';
 import { api, setAdminToken } from '../../lib/api';
 
 interface AdminAuthScreenProps {
   setupRequired: boolean;
+  initialError?: string;
   onAuthenticated: () => void;
   onBackToStore: () => void;
 }
 
 export function AdminAuthScreen({
   setupRequired,
+  initialError = '',
   onAuthenticated,
   onBackToStore,
 }: AdminAuthScreenProps) {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [error, setError] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [error, setError] = useState(initialError);
   const [submitting, setSubmitting] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -23,9 +26,11 @@ export function AdminAuthScreen({
     setError('');
     setSubmitting(true);
     try {
+      const cleanedPassword = password.trim();
+      const cleanedConfirm = confirmPassword.trim();
       const res = setupRequired
-        ? await api.setupAdminPassword(password, confirmPassword)
-        : await api.loginAdmin(password);
+        ? await api.setupAdminPassword(cleanedPassword, cleanedConfirm)
+        : await api.loginAdmin(cleanedPassword);
       setAdminToken(res.token);
       setPassword('');
       setConfirmPassword('');
@@ -68,17 +73,28 @@ export function AdminAuthScreen({
             <label htmlFor="admin-pass" className="block text-xs text-[#D8D3C9] mb-2">
               {setupRequired ? 'كلمة المرور الجديدة' : 'كلمة المرور'}
             </label>
-            <input
-              id="admin-pass"
-              type="password"
-              required
-              minLength={setupRequired ? 8 : 1}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              autoComplete={setupRequired ? 'new-password' : 'current-password'}
-              placeholder="••••••••"
-              className="w-full px-4 py-3 bg-[#0B0B0D] border border-white/20 text-sm text-white placeholder:text-white/30 focus:outline-none focus:border-[#C6A15B]"
-            />
+            <div className="relative">
+              <input
+                id="admin-pass"
+                type={showPassword ? 'text' : 'password'}
+                dir="ltr"
+                required
+                minLength={setupRequired ? 8 : 1}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                autoComplete={setupRequired ? 'new-password' : 'current-password'}
+                placeholder="••••••••"
+                className="w-full pl-11 pr-4 py-3 bg-[#0B0B0D] border border-white/20 text-sm text-white text-left placeholder:text-white/30 focus:outline-none focus:border-[#C6A15B]"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                aria-label={showPassword ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+                className="absolute left-3 top-1/2 -translate-y-1/2 text-[#B5B0A6] hover:text-white p-1"
+              >
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
           </div>
 
           {setupRequired && (
@@ -88,14 +104,15 @@ export function AdminAuthScreen({
               </label>
               <input
                 id="admin-pass-confirm"
-                type="password"
+                type={showPassword ? 'text' : 'password'}
+                dir="ltr"
                 required
                 minLength={8}
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
                 autoComplete="new-password"
                 placeholder="••••••••"
-                className="w-full px-4 py-3 bg-[#0B0B0D] border border-white/20 text-sm text-white placeholder:text-white/30 focus:outline-none focus:border-[#C6A15B]"
+                className="w-full px-4 py-3 bg-[#0B0B0D] border border-white/20 text-sm text-white text-left placeholder:text-white/30 focus:outline-none focus:border-[#C6A15B]"
               />
             </div>
           )}

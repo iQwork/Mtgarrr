@@ -21,8 +21,17 @@ export function getAdminToken(): string | null {
   return adminToken;
 }
 
-async function requestJson<T>(url: string, options: RequestInit = {}, useAdmin = false): Promise<T> {
+async function requestJson<T>(
+  url: string,
+  options: RequestInit = {},
+  useAdmin = false,
+  retryCount = 0,
+): Promise<T> {
+  const method = (options.method || 'GET').toUpperCase();
   const headers = new Headers(options.headers);
+  if (!headers.has('Accept')) {
+    headers.set('Accept', 'application/json');
+  }
   if (typeof options.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
@@ -30,14 +39,45 @@ async function requestJson<T>(url: string, options: RequestInit = {}, useAdmin =
     headers.set('Authorization', `Bearer ${adminToken}`);
   }
 
-  const res = await fetch(url, { ...options, headers });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...options,
+      method,
+      headers,
+      cache: 'no-store',
+      credentials: 'same-origin',
+    });
+  } catch {
+    if (method === 'GET' && retryCount < 1) {
+      await new Promise((r) => window.setTimeout(r, 600));
+      return requestJson<T>(url, options, useAdmin, retryCount + 1);
+    }
+    throw new Error('تعذر الاتصال بالخادم. يرجى التحقق من الاتصال والمحاولة مرة أخرى.');
+  }
+
+  const contentType = res.headers.get('content-type') || '';
+  const isJsonResponse = contentType.includes('application/json');
+
+  if (
+    method === 'GET' &&
+    retryCount < 1 &&
+    (res.status === 502 || res.status === 503 || res.status === 504 || !isJsonResponse)
+  ) {
+    await new Promise((r) => window.setTimeout(r, 600));
+    return requestJson<T>(url, options, useAdmin, retryCount + 1);
+  }
+
   const text = await res.text();
   let data: Record<string, unknown> = {};
   if (text) {
+    if (!isJsonResponse) {
+      throw new Error('تعذر الاتصال بواجهة البيانات. يرجى تحديث الصفحة والمحاولة مرة أخرى.');
+    }
     try {
       data = JSON.parse(text) as Record<string, unknown>;
     } catch {
-      throw new Error('استجابة غير متوقعة من الخادم.');
+      throw new Error('تعذر قراءة استجابة الخادم. يرجى إعادة المحاولة.');
     }
   }
 

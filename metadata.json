@@ -1,0 +1,6 @@
+{
+  "name": "Luxury Perfumes",
+  "description": "متجر إلكتروني فاخر لبيع العطور الشرقية والفرنسية مع لوحة تحكم إدارية متكاملة.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
